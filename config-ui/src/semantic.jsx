@@ -812,9 +812,9 @@ export function SemanticCatalog({api, close, identity}) {
           Catalog revision {service.catalogRevision} · schema {service.schemaVersion}
         </p>
       </details>}
-      {error && <div className="expression-result error">{error}</div>}
+      {error && <div className="expression-result error" role="alert">{error}</div>}
       {Object.entries(resourceState).filter(([,message]) => message).map(([resource,message]) => <p role="status" key={resource}>{resource}: {message}</p>)}
-      {notice && <div className="expression-result success">{notice}</div>}
+      {notice && <div className="expression-result success" role="status">{notice}</div>}
       {advanced && <section className="semantic-source">
         <h3>PostgreSQL semantic sources</h3>
         {!sourcePermitted && <p className="muted">

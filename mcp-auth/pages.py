@@ -69,21 +69,57 @@ def form_action_source(redirect_uri: str) -> str:
     return f"{parts.scheme}:"
 
 STYLE = """
-:root { color-scheme: light dark }
+:root {
+  color-scheme: light dark;
+  --muted-light: #595959;
+  --muted-dark: #c2c2cc;
+  --dt-light: #555566;
+  --dt-dark: #b8b8c8;
+  --border-light: #767687;
+  --border-dark: #88889a;
+  --error-light: #a3261a;
+  --error-dark: #ff8a80;
+  --focus-light: #0b57d0;
+  --focus-dark: #8ab4f8;
+  --muted: var(--muted-light);
+  --dt: var(--dt-light);
+  --border: var(--border-light);
+  --error: var(--error-light);
+  --focus: var(--focus-light);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --muted: var(--muted-dark);
+    --dt: var(--dt-dark);
+    --border: var(--border-dark);
+    --error: var(--error-dark);
+    --focus: var(--focus-dark);
+  }
+}
+@supports (color: light-dark(white, black)) {
+  :root {
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --dt: light-dark(var(--dt-light), var(--dt-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --error: light-dark(var(--error-light), var(--error-dark));
+    --focus: light-dark(var(--focus-light), var(--focus-dark));
+  }
+}
 body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1rem }
 h1 { font-size: 1.3rem; margin-bottom: .25rem }
-p.sub { color: #666; margin-top: 0 }
-dl { border: 1px solid #ccd; padding: .75rem 1rem; border-radius: 4px }
-dt { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: #667 }
+p.sub { color: var(--muted); margin-top: 0 }
+dl { border: 1px solid var(--border); padding: .75rem 1rem; border-radius: 4px }
+dt { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dt) }
 dd { margin: 0 0 .75rem; word-break: break-all; font-family: ui-monospace, monospace }
 dd:last-child { margin-bottom: 0 }
 ul.scopes { padding-left: 1.1rem }
 label { display: block; margin: 1rem 0 .25rem }
-input[type=password] { width: 100%; padding: .5rem; font: inherit }
+input[type=password] { box-sizing: border-box; width: 100%; padding: .5rem; font: inherit }
 .actions { display: flex; gap: .5rem; margin-top: 1.5rem }
 button { font: inherit; padding: .5rem 1rem; cursor: pointer }
 button.primary { font-weight: 600 }
-.error { color: #a3261a; font-weight: 600 }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px }
+.error { color: var(--error); font-weight: 600 }
 """
 
 
@@ -107,9 +143,10 @@ def _document(*, title: str, nonce: str, body: str) -> str:
         "<!doctype html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
         f"<title>{html.escape(title)}</title>"
         f'<style nonce="{html.escape(nonce, quote=True)}">{STYLE}</style>'
-        f"</head><body>{body}</body></html>\n"
+        f"</head><body><main>{body}</main></body></html>\n"
     )
 
 
@@ -121,7 +158,16 @@ def login_page(*, request_id: str, csrf: str, nonce: str, error: str | None = No
     ``mapp_session`` cookie is host-only and SameSite=Strict, so it will not ride
     a top-level navigation arriving from an agent's browser handoff.
     """
-    banner = f'<p class="error">{html.escape(error)}</p>' if error else ""
+    banner = (
+        f'<p id="password-error" class="error" role="alert">{html.escape(error)}</p>'
+        if error
+        else ""
+    )
+    error_attrs = (
+        ' aria-invalid="true" aria-describedby="password-error" autofocus'
+        if error
+        else ""
+    )
     body = (
         "<h1>MAPP administrator sign-in</h1>"
         '<p class="sub">An agent has requested access to this MAPP instance.</p>'
@@ -130,7 +176,7 @@ def login_page(*, request_id: str, csrf: str, nonce: str, error: str | None = No
         f'<input type="hidden" name="rid" value="{html.escape(request_id, quote=True)}">'
         f'<input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
         '<label for="password">Administrator password</label>'
-        '<input id="password" name="password" type="password" autocomplete="current-password" required>'
+        f'<input id="password" name="password" type="password" autocomplete="current-password" required{error_attrs}>'
         '<div class="actions"><button class="primary" type="submit">Sign in</button></div>'
         "</form>"
     )

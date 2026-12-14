@@ -9,6 +9,7 @@
     main { max-width: 900px; margin: 2rem auto; padding: 2rem; }
     code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     pre { background: #f3f6f4; overflow: auto; padding: 1rem; }
+    pre:focus-visible { outline: 3px solid #176b4d; outline-offset: 2px; }
   </style>
 </head>
 <body>
@@ -32,8 +33,8 @@
       <li>After reload, verify the affected map behavior. Template descriptors are checked on save but fetched by XYZ only when used.</li>
     </ol>
 
-    <h2>CLI equivalents</h2>
-    <pre><code>config-cli schema --pointer '/$defs/templateDefinition'
+    <h2 id="cli-equivalents">CLI equivalents</h2>
+    <pre role="region" aria-labelledby="cli-equivalents" tabindex="0"><code>config-cli schema --pointer '/$defs/templateDefinition'
 config-cli schema --pointer '/$defs/locale/properties'
 config-cli schema --pointer '/$defs/layer/properties/gazetteer'
 config-cli plugins list

@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {Component, Suspense, lazy, useEffect, useId, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {createRoot} from 'react-dom/client';
 import {
@@ -31,9 +31,11 @@ import {
   workspaceSaveFailurePhase,
   workspaceSaveStatus,
 } from './api.js';
-import {SemanticCatalog} from './semantic.jsx';
-import {FederatedSources} from './federation.jsx';
 import {enqueueReplacement, ReplacementOffer} from './replacement-offer.jsx';
+
+const loadSemanticCatalog=()=>import('./semantic.jsx').then(module=>({default:module.SemanticCatalog}));
+const loadFederatedSources=()=>import('./federation.jsx').then(module=>({default:module.FederatedSources}));
+const LAZY_AREA_LOADERS={semantic:loadSemanticCatalog,federation:loadFederatedSources};
 
 let csrfToken=sessionStorage.getItem('mapp-csrf')||'';
 const AUTH_REQUIRED_EVENT='mapp-auth-required';
@@ -127,12 +129,117 @@ function JsonObjectEditor({label,value,onChange,disabled=false,help}){const seri
 function Check({label,help,value,onChange,disabled=false}) { return <label className={`check ${disabled?'field-disabled':''}`}><input disabled={disabled} type="checkbox" checked={!!value} onChange={e=>onChange(e.target.checked)}/><span className="check-content"><InfoLabel label={label} help={help}/></span></label> }
 const IconCatalog=React.createContext(null);
 const ReportReplacement=React.createContext(result=>window.dispatchEvent(new CustomEvent('mapp-derived-layer-changed',{detail:result})));
-function SvgPicker({icons,value,onChange}) {
+export function SvgPicker({icons,value,onChange}) {
  const discovery=React.useContext(IconCatalog);
- const [open,setOpen]=useState(false),[query,setQuery]=useState(''),selected=icons.find(icon=>icon.url===value);
- const matches=icons.filter(icon=>`${icon.name} ${icon.filename}`.toLowerCase().includes(query.trim().toLowerCase()));
- const choose=icon=>{onChange(icon.url);setQuery('');setOpen(false)};
- return <label className="svg-picker"><InfoLabel label="SVG icon"/><button type="button" className="svg-picker-trigger" aria-haspopup="listbox" aria-expanded={open} onClick={()=>setOpen(!open)}>{selected?<><img src={selected.url} alt=""/><span><strong>{selected.name}</strong><small>{selected.filename}</small></span></>:<span className="svg-placeholder">Choose an SVG icon</span>}<span className="svg-chevron">⌄</span></button>{open&&<div className="svg-picker-menu"><input autoFocus type="search" value={query} placeholder="Search SVG icons…" onChange={event=>setQuery(event.target.value)} onKeyDown={event=>{if(event.key==='Escape')setOpen(false);if(event.key==='Enter'&&matches[0]){event.preventDefault();choose(matches[0])}}}/><div className="svg-picker-options" role="listbox">{matches.map(icon=><button type="button" role="option" aria-selected={icon.url===value} className={icon.url===value?'selected':''} key={icon.url} onClick={()=>choose(icon)}><img src={icon.url} alt=""/><span><strong>{icon.name}</strong><small>{icon.filename}</small></span>{icon.url===value&&<span className="svg-check">✓</span>}</button>)}{matches.length===0&&<p>{discovery?.error?'No matching icons in the available list.':discovery?.loading&&!discovery.data?'Loading SVG icons…':icons.length?'No matching SVG icons.':'No SVG icons were found.'}</p>}</div></div>}</label>
+ const pickerId=useId();
+ const labelId=`${pickerId}-label`,valueId=`${pickerId}-value`,searchId=`${pickerId}-search`,listboxId=`${pickerId}-listbox`;
+ const containerRef=useRef(null),triggerRef=useRef(null),searchInputRef=useRef(null),optionRefs=useRef([]),composingRef=useRef(false);
+ const [open,setOpen]=useState(false),[query,setQuery]=useState(''),[activeIndex,setActiveIndex]=useState(-1);
+ const selected=icons.find(icon=>icon.url===value);
+ const matches=useMemo(()=>icons.filter(icon=>`${icon.name} ${icon.filename}`.toLowerCase().includes(query.trim().toLowerCase())),[icons,query]);
+ const resolvedActiveIndex=matches.length===0?-1:(activeIndex>=0&&activeIndex<matches.length?activeIndex:0);
+ const activeOptionId=open&&resolvedActiveIndex>=0?`${listboxId}-option-${resolvedActiveIndex}`:undefined;
+ const emptyMessage=discovery?.error?'No matching icons in the available list.':discovery?.loading&&!discovery.data?'Loading SVG icons…':icons.length?'No matching SVG icons.':'No SVG icons were found.';
+ const closeMenu=({restoreFocus=false}={})=>{
+  composingRef.current=false;
+  setOpen(false);
+  setQuery('');
+  setActiveIndex(-1);
+  if(restoreFocus)triggerRef.current?.focus();
+ };
+ const openMenu=(initialIndex)=>{
+  const selectedIndex=icons.findIndex(icon=>icon.url===value);
+  const fallbackIndex=selectedIndex>=0?selectedIndex:(icons.length?0:-1);
+  setQuery('');
+  setActiveIndex(typeof initialIndex==='number'?initialIndex:fallbackIndex);
+  setOpen(true);
+ };
+ const choose=icon=>{
+  onChange(icon.url);
+  closeMenu({restoreFocus:true});
+ };
+ useEffect(()=>{
+  if(open)searchInputRef.current?.focus();
+ },[open]);
+ useEffect(()=>{
+  if(open&&resolvedActiveIndex>=0)optionRefs.current[resolvedActiveIndex]?.scrollIntoView?.({block:'nearest'});
+ },[open,resolvedActiveIndex]);
+ useEffect(()=>{
+  if(!open)return undefined;
+  const handleOutside=event=>{
+   if(!containerRef.current?.contains(event.target))closeMenu({restoreFocus:false});
+  };
+  document.addEventListener('pointerdown',handleOutside);
+  document.addEventListener('mousedown',handleOutside);
+  return ()=>{
+   document.removeEventListener('pointerdown',handleOutside);
+   document.removeEventListener('mousedown',handleOutside);
+  };
+ },[open]);
+ const handleBlur=event=>{
+  if(open&&event.relatedTarget&&!containerRef.current?.contains(event.relatedTarget))closeMenu({restoreFocus:false});
+ };
+ const handleTriggerKeyDown=event=>{
+  if(event.key==='ArrowDown'){
+   event.preventDefault();
+   if(!open)openMenu();
+  }else if(event.key==='ArrowUp'){
+   event.preventDefault();
+   if(!open)openMenu(icons.length?icons.length-1:-1);
+  }else if(event.key==='Escape'&&open){
+   event.preventDefault();
+   event.stopPropagation();
+   closeMenu({restoreFocus:true});
+  }
+ };
+ const handleQueryChange=event=>{
+  const nextQuery=event.target.value;
+  setQuery(nextQuery);
+  const nextMatches=icons.filter(icon=>`${icon.name} ${icon.filename}`.toLowerCase().includes(nextQuery.trim().toLowerCase()));
+  const selectedIndex=nextMatches.findIndex(icon=>icon.url===value);
+  setActiveIndex(selectedIndex>=0?selectedIndex:(nextMatches.length?0:-1));
+ };
+ const handleSearchKeyDown=event=>{
+  const isComposing=Boolean(composingRef.current||event.nativeEvent?.isComposing||event.isComposing||event.keyCode===229);
+  if(isComposing)return;
+  if(event.key==='ArrowDown'){
+   event.preventDefault();
+   if(matches.length)setActiveIndex(resolvedActiveIndex<0?0:(resolvedActiveIndex+1)%matches.length);
+  }else if(event.key==='ArrowUp'){
+   event.preventDefault();
+   if(matches.length)setActiveIndex(resolvedActiveIndex<=0?matches.length-1:resolvedActiveIndex-1);
+  }else if(event.key==='Home'&&!query&&matches.length){
+   event.preventDefault();
+   setActiveIndex(0);
+  }else if(event.key==='End'&&!query&&matches.length){
+   event.preventDefault();
+   setActiveIndex(matches.length-1);
+  }else if(event.key==='Enter'){
+   event.preventDefault();
+   if(resolvedActiveIndex>=0&&matches[resolvedActiveIndex])choose(matches[resolvedActiveIndex]);
+  }else if(event.key==='Escape'){
+   event.preventDefault();
+   event.stopPropagation();
+   closeMenu({restoreFocus:true});
+  }else if(event.key==='Tab'&&event.shiftKey){
+   event.preventDefault();
+   closeMenu({restoreFocus:true});
+  }
+ };
+ return <div className="svg-picker" ref={containerRef} onBlur={handleBlur}>
+  <InfoLabel label="SVG icon"/>
+  <span id={labelId} className="sr-only">SVG icon</span>
+  <button ref={triggerRef} type="button" className="svg-picker-trigger" aria-haspopup="listbox" aria-expanded={open} aria-controls={open?listboxId:undefined} aria-labelledby={`${labelId} ${valueId}`} onClick={()=>open?closeMenu({restoreFocus:true}):openMenu()} onKeyDown={handleTriggerKeyDown}>{selected?<><img src={selected.url} alt=""/><span id={valueId}><strong>{selected.name}</strong><small>{selected.filename}</small></span></>:<span id={valueId} className="svg-placeholder">Choose an SVG icon</span>}<span className="svg-chevron" aria-hidden="true">⌄</span></button>
+  {open&&<div className="svg-picker-menu">
+   <label htmlFor={searchId} className="sr-only">Search SVG icons</label>
+   <input ref={searchInputRef} id={searchId} type="search" role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listboxId} aria-activedescendant={activeOptionId} value={query} placeholder="Search SVG icons…" onChange={handleQueryChange} onCompositionStart={()=>{composingRef.current=true}} onCompositionEnd={()=>{composingRef.current=false}} onKeyDown={handleSearchKeyDown}/>
+   <div id={listboxId} className="svg-picker-options" role="listbox" tabIndex={-1} aria-label="SVG icons">{matches.map((icon,index)=>{
+    const isSelected=icon.url===value,isActive=index===resolvedActiveIndex;
+    return <div key={icon.url} id={`${listboxId}-option-${index}`} ref={node=>{optionRefs.current[index]=node}} role="option" aria-selected={isSelected} className={`svg-picker-option${isSelected?' selected':''}${isActive?' active':''}`} onMouseEnter={()=>setActiveIndex(index)} onMouseDown={event=>event.preventDefault()} onClick={()=>choose(icon)}><img src={icon.url} alt=""/><span><strong>{icon.name}</strong><small>{icon.filename}</small></span>{isSelected&&<span className="svg-check" aria-hidden="true">✓</span>}</div>;
+   })}</div>
+   {matches.length===0&&<p className="svg-picker-empty" role="status">{emptyMessage}</p>}
+  </div>}
+ </div>;
 }
 const ICON_TYPES=['dot','target','triangle','square','diamond','semiCircle','circle','markerLetter','markerColor','Custom SVG'];
 const INFO_TYPES=['text','textarea','html','link','numeric','integer','boolean','date','datetime','time','json','dataview','pills','image','images','documents','geometry','pin'];
@@ -388,6 +495,40 @@ function IconDiscoveryNotice({discovery}){
 export function Dashboard({openSecurity,openDerivedLayers,openSemantic,openFederation,onLogout=()=>{},derivedChange=null,activeArea="workspace",openWorkspace=()=>{},children}){
  const [ws,setWorkspace]=useState(null),[rev,setRev]=useState(),[selected,setSelected]=useState(),[selectedCatalog,setSelectedCatalog]=useState(),[selectedLocale,setSelectedLocale]=useState(),[dirty,setDirty]=useState(false),[activity,setActivity]=useState(null),[errors,setErrors]=useState([]),[status,setStatus]=useState(null),[search,setSearch]=useState(''),[catSearch,setCatSearch]=useState(''),[sidebarMode,setSidebarMode]=useState('layers'),[sidebarOpen,setSidebarOpen]=useState(false),[offers,setOffers]=useState([]);
  const [boundaryData,setBoundaryData]=useState(null);
+ const [mobileQuery]=useState(()=>window.matchMedia?.('(max-width: 760px)'));
+ const [mobileNav,setMobileNav]=useState(!!mobileQuery?.matches);
+ const sidebarRef=useRef(null),sidebarCloseRef=useRef(null),sidebarTriggerRef=useRef(null);
+ const wasDrawerOpen=useRef(false);
+ const showNavigator=activeArea==='workspace'&&sidebarMode!=='catalog';
+ const mobileDrawerOpen=mobileNav&&showNavigator&&sidebarOpen;
+ useEffect(()=>{
+  if(!mobileQuery)return;
+  const onChange=event=>{
+   if(event.matches&&sidebarRef.current?.contains(document.activeElement))sidebarTriggerRef.current?.focus();
+   setMobileNav(event.matches);
+  };
+  mobileQuery.addEventListener('change',onChange);
+  return()=>mobileQuery.removeEventListener('change',onChange);
+ },[mobileQuery]);
+ useEffect(()=>{
+  if(!mobileNav||!showNavigator)setSidebarOpen(false);
+ },[mobileNav,showNavigator]);
+ useEffect(()=>{
+  if(!mobileDrawerOpen)return;
+  const onKeyDown=event=>{
+   if(event.key==='Escape'&&!event.isComposing){event.preventDefault();setSidebarOpen(false)}
+  };
+  document.addEventListener('keydown',onKeyDown);
+  return()=>document.removeEventListener('keydown',onKeyDown);
+ },[mobileDrawerOpen]);
+ React.useLayoutEffect(()=>{
+  if(mobileDrawerOpen)sidebarCloseRef.current?.focus({preventScroll:true});
+  else if(wasDrawerOpen.current&&showNavigator){
+   if(mobileNav)sidebarTriggerRef.current?.focus();
+   else if(document.activeElement===document.body)sidebarRef.current?.focus();
+  }
+  wasDrawerOpen.current=mobileDrawerOpen;
+ },[mobileDrawerOpen,showNavigator,mobileNav]);
  const activityRef=useRef(null),busy=activity!==null,saving=activity==='saving',reloading=activity==='reloading';
  const beginActivity=next=>{if(activityRef.current)return false;activityRef.current=next;setActivity(next);return true};
  const endActivity=completed=>{if(activityRef.current!==completed)return;activityRef.current=null;setActivity(null)};
@@ -481,8 +622,8 @@ export function Dashboard({openSecurity,openDerivedLayers,openSemantic,openFeder
  if(!ws)return <div className="loading-shell" aria-live="polite" aria-atomic="true">{status?.kind==='error'?<div className="initial-load-error"><strong>{status.message}</strong>{status.errors?.length>0&&<ul>{status.errors.map((error,index)=><li key={index}>{error.path}: {error.message}</li>)}</ul>}<button disabled={busy} onClick={()=>load(true)}>Retry</button></div>:<p>Loading workspace…</p>}</div>;
  const layer=layers[selected],activityText=activity==='loading'?'Refreshing workspace…':activity==='validating'?'Validating…':saving?'Restarting XYZ…':reloading?'Reloading XYZ…':dirty?'Unsaved changes':'Saved';
  return <div className="app-shell">
-  <a className="skip-link" href="#editor">Skip to workspace editor</a>
-  <header className="app-header">
+  {showNavigator&&<a className="skip-link" href="#editor" inert={mobileDrawerOpen}>Skip to workspace editor</a>}
+  <header className="app-header" inert={mobileDrawerOpen}>
    <button className="brand-lockup" disabled={busy} onClick={()=>{openWorkspace();setSelected();setSidebarMode('layers')}} aria-label="Open workspace settings">
     <span className="brand-mark" aria-hidden="true">M</span>
     <span><strong>MAPP</strong><small>Platform console</small></span>
@@ -504,7 +645,7 @@ export function Dashboard({openSecurity,openDerivedLayers,openSemantic,openFeder
     <button disabled={busy} className="icon-button inverse" aria-label="Logout" title="Logout" onClick={onLogout}><LogOut size={18} aria-hidden="true"/></button>
    </div>
   </header>
-  <div className="status-region dashboard-status" aria-live="polite" aria-atomic="true">
+  <div className="status-region dashboard-status" aria-live="polite" aria-atomic="true" inert={mobileDrawerOpen}>
    {offers.length>0&&<div style={{maxHeight:'38vh',overflowY:'auto'}}>{offers.map(offer=><ReplacementOffer
     key={JSON.stringify([offer.result.name,offer.result.semanticProfile?.assetId,offer.result.semanticProfile?.generation])}
     api={api} offer={offer} workspace={ws} reconcile={reconcileDerivedWorkspace} busy={busy}
@@ -512,21 +653,21 @@ export function Dashboard({openSecurity,openDerivedLayers,openSemantic,openFeder
    {status&&<div className={`status-bar ${status.kind}`}><div><strong>{status.message}</strong>{status.errors?.length>0&&<ul>{status.errors.map((error,index)=><li key={index}>{error.path}: {error.message}</li>)}</ul>}</div><button aria-label="Dismiss status" onClick={()=>setStatus(null)}><X size={17} aria-hidden="true"/></button></div>}
   </div>
   <main className={`dashboard-main ${sidebarMode==='catalog'?'source-catalog-main':''}`} hidden={activeArea!=='workspace'} aria-busy={busy} inert={busy||activeArea!=='workspace'}>
-   {pluginDiscovery.error&&<p role="status">Plugin discovery failed. {pluginDiscovery.data?'Showing the last successful plugin list. ':''}{pluginDiscovery.error} <button disabled={pluginDiscovery.loading} onClick={pluginDiscovery.refresh}>Retry plugin discovery</button></p>}
+   {pluginDiscovery.error&&<p role="status" inert={mobileDrawerOpen}>Plugin discovery failed. {pluginDiscovery.data?'Showing the last successful plugin list. ':''}{pluginDiscovery.error} <button disabled={pluginDiscovery.loading} onClick={pluginDiscovery.refresh}>Retry plugin discovery</button></p>}
    {sidebarMode==='catalog'?<SourceCatalog discovery={tableDiscovery} iconDiscovery={iconDiscovery} catalog={catalog} selected={selectedCatalog} onSelect={setSelectedCatalog} search={catSearch} setSearch={setCatSearch} addTable={addTable} namedReadOnly={namedReadOnly} openDerivedLayers={openDerivedLayers}/>:<>
-   <button className={`sidebar-scrim ${sidebarOpen?'visible':''}`} aria-label="Close workspace navigator" onClick={()=>setSidebarOpen(false)}></button>
-   <aside className={`workspace-sidebar ${sidebarOpen?'open':''}`}>
-    <div className="sidebar-context"><span className="eyebrow">Workspace</span><h2>{loc?.name||ws.key}</h2><p>{Object.keys(layers).length} configured layers · {localeKey==='locale'?'Default locale':localeKey}</p></div>
-    <div className="sidebar-panel" role="tabpanel">
-     <button className={`workspace-nav-item ${!selected?'active':''}`} aria-pressed={!selected} onClick={()=>{setSelected();setSidebarOpen(false)}}><Settings2 size={17} aria-hidden="true"/><span><strong>Workspace settings</strong><small>Extent, view and locale defaults</small></span></button>
+   <div className={`sidebar-scrim ${mobileDrawerOpen?'visible':''}`} aria-hidden="true" onClick={()=>setSidebarOpen(false)}/>
+   <aside id="workspace-navigator" ref={sidebarRef} tabIndex={-1} className={`workspace-sidebar ${mobileDrawerOpen?'open':''}`} role={mobileNav?'dialog':undefined} aria-modal={mobileDrawerOpen?'true':undefined} aria-label="Workspace navigator" aria-hidden={mobileNav&&!sidebarOpen?'true':undefined} inert={mobileNav&&!sidebarOpen}>
+    <div className="sidebar-context"><span className="eyebrow">Workspace</span><h2>{loc?.name||ws.key}</h2><p>{Object.keys(layers).length} configured layers · {localeKey==='locale'?'Default locale':localeKey}</p>{mobileNav&&<button ref={sidebarCloseRef} type="button" className="icon-button sidebar-close" aria-label="Close workspace navigator" onClick={()=>setSidebarOpen(false)}><X size={18} aria-hidden="true"/></button>}</div>
+    <div className="sidebar-panel">
+     <button className={`workspace-nav-item ${!selected?'active':''}`} aria-pressed={!selected} onClick={()=>{setSelected();if(mobileDrawerOpen)setSidebarOpen(false)}}><Settings2 size={17} aria-hidden="true"/><span><strong>Workspace settings</strong><small>Extent, view and locale defaults</small></span></button>
      <SearchField label="Filter configured layers" placeholder="Find a configured layer" value={search} onChange={event=>setSearch(event.target.value)}/>
-     <LayerNavigation layers={layers} search={search} selected={selected} setSelected={key=>{setSelected(key);setSidebarOpen(false)}}/>
+     <LayerNavigation layers={layers} search={search} selected={selected} setSelected={key=>{setSelected(key);if(mobileDrawerOpen)setSidebarOpen(false)}}/>
      {Object.keys(layers).length===0&&<p className="sidebar-empty">No layers yet. Add a spatial table from the source catalog.</p>}
     </div>
    </aside>
-   <section id="editor" className="editor-shell">
+   <section id="editor" className="editor-shell" tabIndex={-1} inert={mobileDrawerOpen}>
     <div className="workspace-commandbar">
-     <button className="icon-button rail-trigger" aria-label="Open workspace navigator" title="Open workspace navigator" onClick={()=>setSidebarOpen(true)}><PanelLeft size={19} aria-hidden="true"/></button>
+     <button ref={sidebarTriggerRef} type="button" className="icon-button rail-trigger" aria-label="Workspace navigator" aria-controls="workspace-navigator" aria-expanded={mobileDrawerOpen} title={mobileDrawerOpen?'Close workspace navigator':'Open workspace navigator'} onClick={()=>setSidebarOpen(true)}><PanelLeft size={19} aria-hidden="true"/></button>
      <div className="editor-heading"><span className="eyebrow">{layer?'Layer editor':'Configuration'}</span><h1>{layer?.name||'Workspace settings'}</h1><p>{layer?`${layer.dbs||ws.dbs} · ${layer.table||'non-database layer'}`:'Map extent, locale and workspace defaults'}</p></div>
      <div className="workspace-actions">
       {localeOptions.length>1&&<label className="locale-control"><span>Locale</span><select disabled={busy} value={localeKey} onChange={event=>{setSelectedLocale(event.target.value);setSelected()}}>{localeOptions.map(([key,value])=><option value={key} key={key}>{value?.name||key}</option>)}</select></label>}
@@ -607,7 +748,7 @@ function Layer({workspace,localeKey,layerKey,layer,table,catalog,databases,icons
  const activeDb=layer.dbs||workspaceDb,set=(k,v)=>{const next={...layer};v===''?delete next[k]:next[k]=v;setLayer(next)},available=catalog.filter(t=>t.dbs===activeDb),cols=table?.columns||[],geoms=cols.filter(c=>c.geometryType&&(layer.format!=='mvt'||c.srid===3857)),ids=cols.filter(c=>!c.geometryType),databaseLayer=['cluster','mvt','geojson','vector','wkt'].includes(layer.format)&&!layer.template&&!layer.features&&!layer.tables&&!layer.geoms,tileLayer=layer.format==='tiles',generated=layer._dashboard?.generated||{},clearAuto=(next,key)=>({...next,_dashboard:{...(next._dashboard||{}),generated:{...generated,[key]:false}}});
  const selectTable=v=>{const t=available.find(x=>`${x.schema}.${x.table}`===v),guessed=generatedLayer(t,layer.format),g=guessed.geom,id=guessed.id;setLayer({...layer,table:v,geom:g?.name||'',srid:String(g?.srid||''),qID:id?.name||'',infoj:g?[...standardInfoEntries(g.name),...(layer.infoj||[]).filter(entry=>!['geometry','pin'].includes(entry.type))]:layer.infoj,_dashboard:{...(layer._dashboard||{}),generated:{...generated,geom:true,qID:true,geometryInfo:true,pinInfo:true}}})};
  const selectDb=v=>{const t=catalog.find(x=>x.dbs===v),guessed=generatedLayer(t,layer.format),g=guessed.geom,id=guessed.id;setLayer({...layer,dbs:v,table:t?`${t.schema}.${t.table}`:'',geom:g?.name||'',srid:String(g?.srid||''),qID:id?.name||'',infoj:g?[...standardInfoEntries(g.name),...(layer.infoj||[]).filter(entry=>!['geometry','pin'].includes(entry.type))]:layer.infoj,_dashboard:{...(layer._dashboard||{}),generated:{geom:true,qID:true,geometryInfo:true,pinInfo:true}}})};
- return <div className="panel layer-editor"><div className="form-head"><div><h2>{layer.name||layerKey}</h2><p>{databaseLayer?`${activeDb} · ${layer.table}`:tileLayer?'Tile layer':'Advanced/external XYZ layer'}</p></div><div className="layer-heading-actions">{styledLayer&&<button type="button" onClick={()=>{appearanceRef.current.open=true;appearanceRef.current.scrollIntoView?.({block:'start',behavior:'smooth'})}}>Edit symbols and icons</button>}<button className="danger" onClick={remove}>Remove layer</button></div></div><div className="layer-section-list">
+ return <div className="panel layer-editor"><div className="form-head"><div><h2>{layer.name||layerKey}</h2><p>{databaseLayer?`${activeDb} · ${layer.table}`:tileLayer?'Tile layer':'Advanced/external XYZ layer'}</p></div><div className="layer-heading-actions">{styledLayer&&<button type="button" onClick={()=>{appearanceRef.current.open=true;appearanceRef.current.scrollIntoView?.({block:'start',behavior:window.matchMedia?.('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})}}>Edit symbols and icons</button>}<button className="danger" onClick={remove}>Remove layer</button></div></div><div className="layer-section-list">
   <LayerSection title="Identity and display" summary="Name, folder, visibility and drawing order" open><div className="grid"><Field label="Display name" help="Human-readable name. On leaving this field, the internal key is regenerated with underscores, no special characters, and a numeric suffix when needed." value={layer.name} onChange={v=>set('name',v)} onBlur={()=>renameLayer(layer.name)}/><Field label="Layer folder" value={layer.group||''} onChange={v=>set('group',v.trim())}/><Field label="Drawing order" type="number" step="any" value={layer.zIndex??''} onChange={v=>set('zIndex',v)}/><Check label="Promote when shown" value={layer.promoteDisplay} onChange={v=>set('promoteDisplay',v)}/><Check label="Visible initially" value={layer.display} onChange={v=>set('display',v)}/></div></LayerSection>
   <LayerSection title="Data source" summary={databaseLayer?'Database relation, geometry and feature ID':tileLayer?'Tile request URL':'Preserved advanced XYZ source'} open><div className="grid"><Field label="Format" value={layer.format} options={['mvt','geojson','wkt','tiles']} onChange={v=>set('format',v)}/>{tileLayer&&<Field label="Tile URI" value={layer.URI} onChange={v=>set('URI',v)}/>} {databaseLayer&&<><Field label="Database" value={activeDb} options={databases} onChange={selectDb}/><Field label="Table" value={layer.table} options={available.map(t=>`${t.schema}.${t.table}`)} onChange={selectTable}/><Field label="Geometry column" generated={!!generated.geom} value={layer.geom} options={geoms.map(c=>c.name)} onChange={v=>{const g=geoms.find(c=>c.name===v);setLayer(clearAuto({...layer,geom:v,srid:String(g.srid),infoj:[...standardInfoEntries(v),...(layer.infoj||[]).filter(entry=>!['geometry','pin'].includes(entry.type))]},'geom'))}}/><Field label="SRID" value={layer.srid} readOnly onChange={()=>{}}/><Field label="ID column" generated={!!generated.qID} value={layer.qID} options={ids.map(c=>c.name)} onChange={v=>setLayer(clearAuto({...layer,qID:v},'qID'))}/></>}{!databaseLayer&&!tileLayer&&<p className="muted full">{layer.tables||layer.geoms?'This layer switches source tables or geometry by zoom level. Appearance controls below edit its symbols without changing those zoom rules.':'This source uses advanced XYZ configuration.'} Source settings remain available in Advanced layer JSON.</p>}</div></LayerSection>
   {styledLayer&&<><LayerSection sectionRef={appearanceRef} title="Appearance and legend" summary="Map symbols, data-driven themes and information preview" open><div className="layer-sections"><Preview layer={layer} table={table}/><Symbology layer={layer} table={table} icons={icons} setLayer={setLayer}/><BasicLegendControls layer={layer} setLayer={setLayer}/></div></LayerSection>
@@ -627,7 +768,24 @@ function InfoFields({workspace,localeKey,layerKey,layer,columns,setLayer}) {
  const testExpression=async n=>{setTesting(n);setTests(old=>({...old,[n]:null}));try{const result=await api('/api/expression-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,locale:localeKey,layer:layerKey,index:n})});setTests(old=>({...old,[n]:{kind:'success',...result}}))}catch(error){setTests(old=>({...old,[n]:{kind:'error',message:error.details?.[0]?.message||error.message}}))}finally{setTesting(null)}};
  return <div className="subpanel"><h3>Feature information fields</h3><p className="muted infoj-note">Calculated values expand into a SQL editor where the expression can be tested against a live read-only sample before validation or save.</p>{(layer.infoj||[]).map((e,n)=>{const fixed=['geometry','pin'].includes(e.type),expression=fixed||Object.hasOwn(e,'fieldfx'),source=expression?'Calculated value':'Database column',open=expression&&expanded===n;return <div className={`info-row ${open?'expression-open':''}`} key={n}><Field label="Title" value={e.title??e.label??''} onChange={v=>updateTitle(n,v)}/><Field label="Information type" disabled={fixed} value={e.type||'text'} options={INFO_TYPES} onChange={v=>update(n,'type',v)}/><Field label="Value source" generated={fixed} disabled={fixed} help={fixed?'XYZ requires this system calculated value.':undefined} value={source} options={['Database column','Calculated value']} onChange={value=>{if(value==='Calculated value'){replace(n,{...e,field:alias(),fieldfx:''});setExpanded(n)}else{const next={...e,field:columns[0]?.name||''};delete next.fieldfx;replace(n,next);setTests(old=>({...old,[n]:null}));setExpanded(null)}}}/>{expression?<button type="button" className="expression-toggle" aria-expanded={open} onClick={()=>setExpanded(open?null:n)}>{open?'Hide calculation':'Edit calculation'} <span>{open?'▴':'▾'}</span></button>:<Field label="Database column" value={e.field||''} options={columns.map(c=>c.name)} onChange={v=>update(n,'field',v)}/>}<Check label="Inline" value={!!e.inline} onChange={v=>update(n,'inline',v)}/><Check label="Display" value={e.display!==false} onChange={v=>update(n,'display',v)}/><button className="remove-info" aria-label={`Remove ${e.title||e.label||e.field}`} onClick={()=>remove(n)}>×</button>{open&&<div className="expression-panel"><div className="expression-meta"><Field label="Result key" generated={fixed} value={e.field||''} onChange={v=>update(n,'field',v)}/><Field label="Information type" disabled={fixed} value={e.type||'text'} options={INFO_TYPES} onChange={v=>update(n,'type',v)}/></div><label className="expression-editor"><InfoLabel label="SQL expression" generated={fixed}/><textarea rows="5" spellCheck="false" value={e.fieldfx||''} onChange={event=>update(n,'fieldfx',event.target.value)} placeholder="e.g. concat(stop_name, ' — ', stop_id)::text"/></label><div className="expression-actions"><button type="button" className="test-expression" disabled={testing===n||!e.fieldfx?.trim()} onClick={()=>testExpression(n)}>{testing===n?'Testing…':'Test expression'}</button><span className="muted">Runs one read-only sample query with a 5 second timeout.</span></div>{tests[n]&&<div className={`expression-result ${tests[n].kind}`}><strong>{tests[n].kind==='success'?'Valid expression':'Expression failed'}</strong><span>{tests[n].message}</span>{tests[n].kind==='success'&&<><code>PostgreSQL: {tests[n].postgresType}</code><pre>{tests[n].sample===null?'No non-null sample':JSON.stringify(tests[n].sample,null,2)}</pre></>}</div>}</div>}</div>})}<button className="icon" onClick={()=>setLayer({...layer,infoj:[...(layer.infoj||[]),{type:'text',title:'Field',field:columns[0]?.name||'',inline:true,display:true}]})}>+ field</button></div>
 }
-function Login({onLogin}){const [password,setPassword]=useState(''),[error,setError]=useState('');const submit=async e=>{e.preventDefault();setError('');try{const result=await api('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});csrfToken=result.csrfToken;sessionStorage.setItem('mapp-csrf',csrfToken);onLogin()}catch(err){setError(err.message)}};return <main className="login-shell"><form className="panel login-panel" onSubmit={submit}><span className="brand-mark" aria-hidden="true">M</span><span className="eyebrow">MAPP Platform</span><h1>Administration console</h1><p>Sign in to manage the workspace, data lifecycles, and agent access.</p><label><span>Administrator password</span><input autoFocus autoComplete="current-password" type="password" value={password} onChange={e=>setPassword(e.target.value)}/></label>{error&&<div className="expression-result error">{error}</div>}<button>Sign in</button></form></main>}
+function Login({onLogin}){
+ const [password,setPassword]=useState(''),[error,setError]=useState(''),[submitting,setSubmitting]=useState(false);
+ const passwordRef=useRef(null);
+ const submit=async e=>{
+  e.preventDefault();
+  if(submitting)return;
+  if(!password){setError('Administrator password is required.');passwordRef.current?.focus();return}
+  setSubmitting(true);setError('');
+  try{
+   const result=await api('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});
+   csrfToken=result.csrfToken;sessionStorage.setItem('mapp-csrf',csrfToken);onLogin();
+  }catch(err){
+   setError(err.message);
+   passwordRef.current?.focus();
+  }finally{setSubmitting(false)}
+ };
+ return <main className="login-shell"><form className="panel login-panel" method="post" action="/api/auth/login" onSubmit={submit}><span className="brand-mark" aria-hidden="true">M</span><span className="eyebrow">MAPP Platform</span><h1>Administration console</h1><p>Sign in to manage the workspace, data lifecycles, and agent access.</p><label htmlFor="login-password"><span>Administrator password</span><input ref={passwordRef} id="login-password" name="password" autoFocus autoComplete="current-password" type="password" required aria-invalid={error?'true':undefined} aria-describedby={error?'login-password-error':undefined} value={password} onChange={e=>{setPassword(e.target.value);if(error)setError('')}}/></label>{error&&<div id="login-password-error" className="expression-result error" role="alert">{error}</div>}<button type="submit" disabled={submitting}>{submitting?'Signing in…':'Sign in'}</button></form></main>;
+}
 const DERIVED_ERROR_DEFAULTS={
  'derived_layer.query_invalid':{
   message:'The derived-layer query is not valid SQL.',
@@ -769,12 +927,14 @@ function KnownConsumers({dependents}){
   {[['workspaceLayers','Workspace layers'],['derivedLayers','Derived layers']].map(([key,label])=><div key={key}><strong>{label}</strong>{dependents[key]?.length?<ul>{dependents[key].map(name=><li key={name}>{name}</li>)}</ul>:<p>None reported in this read.</p>}</div>)}
  </div>;
 }
-function ReplacementReview({review,busy,cancel,confirm}){
+export function ReplacementReview({review,busy,cancel,confirm}){
  const {current,proposed,dependents}=review;
  const panel=useRef(null);
+ const reviewId=useId();
+ const previousSqlId=`${reviewId}-previous-sql`,proposedSqlId=`${reviewId}-proposed-sql`;
  useEffect(()=>{panel.current?.focus()},[review]);
  const sqlStyle={whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:'18rem',overflow:'auto'};
- return <section aria-label="Review derived replacement" className="subpanel" tabIndex={-1} ref={panel}>
+ return <section aria-label="Review derived replacement" className="subpanel replacement-review" tabIndex={-1} ref={panel}>
   <h3>Replace derived_layers.{current.name} in place?</h3>
   <p>Published maps can return different values or fail on their next database read as soon as this replacement commits, before any workspace save or reload. PostgreSQL can block the swap when a database object depends on the relation.</p>
   <KnownConsumers dependents={dependents}/>
@@ -783,8 +943,8 @@ function ReplacementReview({review,busy,cancel,confirm}){
    const show=value=>Array.isArray(value)?value.join(', '):value||'None';
    return <React.Fragment key={key}><dt>{label}</dt><dd>{show(current[key])} → {show(proposed[key])}</dd></React.Fragment>;
   })}<dt>Map extent locale</dt><dd>{current.spatialScope?`${current.spatialScope.locale||'Default locale'} ${JSON.stringify(current.spatialScope.envelopes||[])}`:'No stored map extent'} → {proposed.spatialScope?.locale||'Default locale'}. The server resolves its current extent at replacement.</dd></dl>
-  <h4>Previous SQL</h4><pre style={sqlStyle}>{current.query}</pre>
-  <h4>Proposed SQL</h4><pre style={sqlStyle}>{proposed.query}</pre>
+  <h4 id={previousSqlId}>Previous SQL</h4><pre role="region" aria-labelledby={previousSqlId} tabIndex={0} style={sqlStyle}><code>{current.query}</code></pre>
+  <h4 id={proposedSqlId}>Proposed SQL</h4><pre role="region" aria-labelledby={proposedSqlId} tabIndex={0} style={sqlStyle}><code>{proposed.query}</code></pre>
   <button type="button" disabled={busy} onClick={cancel}>Back to definition</button>
   <button type="button" disabled={busy} onClick={confirm}>Confirm in-place replacement</button>
  </section>;
@@ -866,7 +1026,7 @@ export function DerivedLayers({close,active=true,initialName=null,initialAction=
  const chooseAction=(item,value)=>{if(value==='edit')edit(item);else if(value==='refresh')action(item,'refresh');else if(value==='convert')reviewReplacement(item.name);else if(value==='delete')action(item,'drop')};
  useEffect(()=>{if(!initialName)return;if(initialAction==='delete')action({name:initialName},'drop');else edit({name:initialName})},[initialName,initialAction,initialRequestKey]);
  useEffect(()=>{if(!editing)return;const actions=document.querySelector('.derived-layer-form .form-head');if(!actions)return;const button=document.createElement('button');button.type='button';button.className='danger derived-edit-delete';button.textContent='Delete derived layer';button.disabled=busy;button.addEventListener('click',()=>action({name:editing},'drop'));actions.append(button);return()=>button.remove()},[editing,busy]);
- return <div className="management-page"><section className="panel security-panel derived-layer-panel" aria-label="Derived layers"><div className="form-head"><div><h2>Derived layers</h2><p>Managed read-only views in <code>derived_layers</code>. Add the resulting relation to the workspace separately.</p></div><button onClick={close}>Close</button></div>{capabilities&&<p className="muted">PostGIS {capabilities.extensions?.postgis||'unavailable'} · H3 {capabilities.h3Available?(capabilities.extensions?.h3||'available'):'unavailable'} · ordinary views update dynamically; materialized views refresh only on request.</p>}{error&&<div className="expression-result error">{error}</div>}{notice&&<div className="expression-result">{notice}</div>}{review&&<ReplacementReview review={review} busy={busy} cancel={()=>setReview(null)} confirm={()=>submit(review.proposed,true)}/>}<DraftCleanupStatus status={draftStatus} error={draftError}/><div className="derived-browser"><div className="derived-layer-list"><SearchField label="Find derived relation" placeholder="Find a derived relation" value={derivedSearch} onChange={event=>setDerivedSearch(event.target.value)}/>{items.filter(item=>item.name.toLowerCase().includes(derivedSearch.toLowerCase())).map(item=><div className="token-row" key={item.name}><span><strong>derived_layers.{item.name}</strong><small>{item.kind} · {item.sources.join(', ')}{item.refreshedAt?` · refreshed ${item.refreshedAt}`:''}</small><DerivedDraftStatus draft={draftStatus?.drafts?.find(draft=>draft.assetId===item.semanticProfile?.assetId&&draft.generation===item.semanticProfile?.generation)||item.draft}/></span><label className="derived-action-select"><span>Edit or delete</span><select disabled={busy||!!review} value="" aria-label={`Edit or delete derived_layers.${item.name}`} onChange={event=>chooseAction(item,event.target.value)}><option value="" disabled>Choose action…</option><option value="edit">Edit definition</option>{item.kind==='materialized'&&<option value="refresh">Refresh data</option>}<option value="convert">Convert to {item.kind==='materialized'?'view':'materialized'}</option><option value="delete">Delete derived layer</option></select></label></div>)}</div><form className="derived-layer-form" onSubmit={save}><fieldset disabled={busy||!!review} style={{display:'contents'}}><div className="form-head"><h3>{editing?`Edit derived_layers.${editing}`:'Create derived relation'}</h3>{editing&&<button type="button" onClick={()=>{setEditing(null);setDefinition(blank);setError('')}}>Cancel edit</button>}</div><div className="grid"><Field label="Name" disabled={!!editing} value={definition.name} onChange={value=>setDefinition({...definition,name:value})}/><Field label="Kind" value={definition.kind} options={['view','materialized']} onChange={value=>setDefinition({...definition,kind:value})}/><Field label="ID column" value={definition.idColumn} onChange={value=>setDefinition({...definition,idColumn:value})}/><Field label="Geometry column" value={definition.geometryColumn} onChange={value=>setDefinition({...definition,geometryColumn:value})}/><label className="full"><InfoLabel label="Source relations"/><input value={definition.sources} onChange={event=>setDefinition({...definition,sources:event.target.value})} placeholder="leeds.definitive_paths, reference.h3_cells"/></label><label className="full"><span className="field-label">Description</span><input value={definition.description} onChange={event=>setDefinition({...definition,description:event.target.value})}/></label><label className="full expression-editor"><span className="field-label">One read-only SELECT</span><textarea rows="12" spellCheck="false" value={definition.query} onChange={event=>setDefinition({...definition,query:event.target.value})} placeholder="SELECT … FROM schema.table_a JOIN schema.table_b ON …"/></label></div><p className="muted">The server retains final output intersecting the workspace map area at one zoom level out (z−1). Aggregates and window calculations still use the complete query input unless your SQL intentionally limits its source rows.</p><p className="muted">Every source must be schema-qualified and declared above. {editing&&'Save derived layer opens a review of the current SQL, proposed SQL and known consumers before confirmation.'}</p><button disabled={busy}>{busy?'Please wait…':editing?'Save derived layer':'Create derived relation'}</button></fieldset></form></div></section></div>
+ return <div className="management-page"><section className="panel security-panel derived-layer-panel" aria-label="Derived layers"><div className="form-head"><div><h2>Derived layers</h2><p>Managed read-only views in <code>derived_layers</code>. Add the resulting relation to the workspace separately.</p></div><button onClick={close}>Close</button></div>{capabilities&&<p className="muted">PostGIS {capabilities.extensions?.postgis||'unavailable'} · H3 {capabilities.h3Available?(capabilities.extensions?.h3||'available'):'unavailable'} · ordinary views update dynamically; materialized views refresh only on request.</p>}{error&&<div className="expression-result error" role={typeof error==='string'?'alert':undefined}>{error}</div>}{notice&&<div className="expression-result" role="status">{notice}</div>}{review&&<ReplacementReview review={review} busy={busy} cancel={()=>setReview(null)} confirm={()=>submit(review.proposed,true)}/>}<DraftCleanupStatus status={draftStatus} error={draftError}/><div className="derived-browser"><div className="derived-layer-list"><SearchField label="Find derived relation" placeholder="Find a derived relation" value={derivedSearch} onChange={event=>setDerivedSearch(event.target.value)}/>{items.filter(item=>item.name.toLowerCase().includes(derivedSearch.toLowerCase())).map(item=><div className="token-row" key={item.name}><span><strong>derived_layers.{item.name}</strong><small>{item.kind} · {item.sources.join(', ')}{item.refreshedAt?` · refreshed ${item.refreshedAt}`:''}</small><DerivedDraftStatus draft={draftStatus?.drafts?.find(draft=>draft.assetId===item.semanticProfile?.assetId&&draft.generation===item.semanticProfile?.generation)||item.draft}/></span><label className="derived-action-select"><span>Edit or delete</span><select disabled={busy||!!review} value="" aria-label={`Edit or delete derived_layers.${item.name}`} onChange={event=>chooseAction(item,event.target.value)}><option value="" disabled>Choose action…</option><option value="edit">Edit definition</option>{item.kind==='materialized'&&<option value="refresh">Refresh data</option>}<option value="convert">Convert to {item.kind==='materialized'?'view':'materialized'}</option><option value="delete">Delete derived layer</option></select></label></div>)}</div><form className="derived-layer-form" onSubmit={save}><fieldset disabled={busy||!!review} style={{display:'contents'}}><div className="form-head"><h3>{editing?`Edit derived_layers.${editing}`:'Create derived relation'}</h3>{editing&&<button type="button" onClick={()=>{setEditing(null);setDefinition(blank);setError('')}}>Cancel edit</button>}</div><div className="grid"><Field label="Name" disabled={!!editing} value={definition.name} onChange={value=>setDefinition({...definition,name:value})}/><Field label="Kind" value={definition.kind} options={['view','materialized']} onChange={value=>setDefinition({...definition,kind:value})}/><Field label="ID column" value={definition.idColumn} onChange={value=>setDefinition({...definition,idColumn:value})}/><Field label="Geometry column" value={definition.geometryColumn} onChange={value=>setDefinition({...definition,geometryColumn:value})}/><label className="full"><InfoLabel label="Source relations"/><input value={definition.sources} onChange={event=>setDefinition({...definition,sources:event.target.value})} placeholder="leeds.definitive_paths, reference.h3_cells"/></label><label className="full"><span className="field-label">Description</span><input value={definition.description} onChange={event=>setDefinition({...definition,description:event.target.value})}/></label><label className="full expression-editor"><span className="field-label">One read-only SELECT</span><textarea rows="12" spellCheck="false" value={definition.query} onChange={event=>setDefinition({...definition,query:event.target.value})} placeholder="SELECT … FROM schema.table_a JOIN schema.table_b ON …"/></label></div><p className="muted">The server retains final output intersecting the workspace map area at one zoom level out (z−1). Aggregates and window calculations still use the complete query input unless your SQL intentionally limits its source rows.</p><p className="muted">Every source must be schema-qualified and declared above. {editing&&'Save derived layer opens a review of the current SQL, proposed SQL and known consumers before confirmation.'}</p><button disabled={busy}>{busy?'Please wait…':editing?'Save derived layer':'Create derived relation'}</button></fieldset></form></div></section></div>
 }
 export const TOKEN_SCOPE_OPTIONS=[
  {id:'inspect',group:'Workspace',label:'Inspect workspace',help:'Read workspace, catalog, and derived-layer configuration.'},
@@ -1156,7 +1316,7 @@ export function Security({close,hash}){
  const sectionButton=id=>({'aria-label':{requests:'Requests',agents:'Agent access',cli:'CLI access',audit:'Audit trail'}[id],'aria-controls':`security-${id}`,'aria-current':section===id?'true':undefined,className:section===id?'active':undefined,onClick:()=>setSection(id)});
  return <div className="management-page"><section className="panel security-panel access-panel" role="region" aria-labelledby="access-title">
   <div className="form-head security-header"><div><span className="eyebrow">Administration</span><h2 id="access-title">Access and audit</h2><p>Review agent requests, manage credentials, and follow the authorization trail.</p></div><button autoFocus className="icon-button" aria-label="Close" title="Close" onClick={close}><X size={19} aria-hidden="true"/></button></div>
-  {error&&<div className="expression-result error">{error}</div>}
+  {error&&<div className="expression-result error" role="alert">{error}</div>}
   {Object.entries(resourceState).filter(([,message])=>message).map(([resource,message])=><p role="status" key={resource}>{resource}: {message}</p>)}
   <div className="security-layout">
    <nav className="security-nav" aria-label="Access and audit sections">
@@ -1203,7 +1363,58 @@ export function Security({close,hash}){
   </div>
  </section></div>;
 }
-export function Root(){
+class LazyAreaBoundary extends Component{
+ constructor(props){super(props);this.state={error:null}}
+ static getDerivedStateFromError(error){return{error}}
+ render(){
+  const {error}=this.state,{title,active,close,headingId,onRetry,children}=this.props;
+  if(!error)return children;
+  const detail=error?.message||'A network or deployment error interrupted loading this section.';
+  return <div className="management-page">
+   <section className="panel" aria-labelledby={headingId}>
+    <div className="form-head">
+     <div>
+      <h2 id={headingId}>{title}</h2>
+      <p>This area could not be loaded right now.</p>
+     </div>
+     <button type="button" onClick={close}>Close</button>
+    </div>
+    <div className="expression-result error" role={active?'alert':undefined}>
+     <strong>Failed to load {title.toLowerCase()}.</strong>
+     <p>{detail}</p>
+     <p className="muted">Your unsaved work in the workspace and other visited areas is preserved. Try loading this area again, or return to the workspace and save your changes before refreshing the page.</p>
+    </div>
+    <div className="expression-actions">
+     <button type="button" onClick={onRetry}>Retry loading {title}</button>
+     <button type="button" onClick={close}>Return to workspace</button>
+    </div>
+   </section>
+  </div>;
+ }
+}
+export function LazyPlatformArea({title,loader,componentProps,active,close}){
+ const [attempt,setAttempt]=useState(0);
+ const headingId=useId();
+ const AreaComponent=useMemo(()=>lazy(loader),[loader,attempt]);
+ const retry=()=>setAttempt(count=>count+1);
+ return <LazyAreaBoundary key={attempt} title={title} active={active} close={close} headingId={headingId} onRetry={retry}>
+  <Suspense fallback={<div className="management-page">
+   <section className="panel" aria-busy="true" aria-labelledby={headingId}>
+    <div className="form-head">
+     <div>
+      <h2 id={headingId}>{title}</h2>
+      <p>Loading {title.toLowerCase()}…</p>
+     </div>
+     <button type="button" onClick={close}>Close</button>
+    </div>
+    <progress aria-label={`Loading ${title}`}/>
+   </section>
+  </div>}>
+   <AreaComponent {...componentProps}/>
+  </Suspense>
+ </LazyAreaBoundary>;
+}
+export function Root({loaders=LAZY_AREA_LOADERS}={}){
  const [authenticated,setAuthenticated]=useState(null),[identity,setIdentity]=useState(null),[hash,setHash]=useState(()=>window.location.hash),[area,setArea]=useState('workspace'),[visited,setVisited]=useState({}),[derived,setDerived]=useState({});
  const navigate=next=>{setArea(next);setVisited(old=>({...old,[next]:true}))};
  const requireLogin=()=>{setAuthenticated(false);setIdentity(null);setArea('workspace');setVisited({});setDerived({})};
@@ -1217,8 +1428,8 @@ export function Root(){
  const close=()=>navigate('workspace');
  return <Dashboard activeArea={area} openWorkspace={close} onLogout={logout} openSecurity={()=>navigate('security')} openDerivedLayers={choice=>{setDerived(old=>({...choice,requestId:(old.requestId||0)+1}));navigate('derived')}} openSemantic={()=>navigate('semantic')} openFederation={()=>navigate('federation')}>
   {visited.derived&&<main className="platform-area" hidden={area!=='derived'} inert={area!=='derived'}><DerivedLayers active={area==='derived'} initialName={derived.name} initialAction={derived.action} initialRequestKey={derived.requestId} close={close}/></main>}
-  {visited.semantic&&<main className="platform-area" hidden={area!=='semantic'} inert={area!=='semantic'}><SemanticCatalog api={api} identity={identity} close={close}/></main>}
-  {visited.federation&&<main className="platform-area" hidden={area!=='federation'} inert={area!=='federation'}><FederatedSources api={api} close={close}/></main>}
+  {visited.semantic&&<main className="platform-area" hidden={area!=='semantic'} inert={area!=='semantic'}><LazyPlatformArea title="Semantic catalog" loader={loaders.semantic||loadSemanticCatalog} active={area==='semantic'} close={close} componentProps={{api,identity,close}}/></main>}
+  {visited.federation&&<main className="platform-area" hidden={area!=='federation'} inert={area!=='federation'}><LazyPlatformArea title="Federated sources" loader={loaders.federation||loadFederatedSources} active={area==='federation'} close={close} componentProps={{api,close}}/></main>}
   {visited.security&&<main className="platform-area" hidden={area!=='security'} inert={area!=='security'}><Security close={close} hash={hash}/></main>}
  </Dashboard>;
 }

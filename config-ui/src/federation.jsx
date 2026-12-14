@@ -347,8 +347,8 @@ export function FederatedSources({api, close}) {
         </div>
         <button autoFocus disabled={busy} onClick={close}>Close</button>
       </div>
-      {error && <div className="expression-result error">{error}</div>}
-      {notice && <div className="expression-result success">{notice}</div>}
+      {error && <div className="expression-result error" role="alert">{error}</div>}
+      {notice && <div className="expression-result success" role="status">{notice}</div>}
 
       {listed && !aliases.length && <div className="panel empty">
         No active sources. Retired aliases are deliberately omitted here, and
